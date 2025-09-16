@@ -1,0 +1,149 @@
+from machine import Pin, mem32, ADC, PWM      # Importa control de pines digitales (Pin), acceso a registro GPIO (mem32),
+                                              # conversor analógico-digital (ADC) y PWM para el buzzer (PWM).
+
+from micropython import const                 # Permite definir constantes en tiempo de compilación (más eficiente).
+from time import sleep                        # Función de pausa en segundos.
+
+# Dirección del registro de salida GPIO (0..31)
+m = const(0x3FF44004)                         # Dirección del registro GPIO_OUT_REG de ESP32 (bits 0..31 controlan GPIO 0..31).
+
+# Potenciómetro (GPIO34) 0.8x..2.5x 
+adc_speed = ADC(Pin(34))                      # Crea un ADC en el pin 34 (donde conectaste el potenciómetro).
+adc_speed.atten(ADC.ATTN_11DB)                # Configura atenuación 11 dB → rango aprox 0..3.3V.
+adc_speed.width(ADC.WIDTH_12BIT)              # Resolución del ADC a 12 bits → lecturas 0..4095.
+MIN_SCALE = 0.8                               # Factor mínimo de escala de tiempo (un poco más rápido que 1x).
+MAX_SCALE = 2.5                               # Factor máximo de escala de tiempo (más lento).
+def dly(s):                                   # Función de delay escalable por el potenciómetro.
+    k = MIN_SCALE + (adc_speed.read()/4095) * (MAX_SCALE - MIN_SCALE)  # Calcula factor k mapeando lectura 0..4095 a 0.8..2.5.
+    sleep(s * k)                              # Duerme s segundos multiplicados por k (ajusta velocidad global).
+
+#  Salidas (semaforos/peatonales) 
+for p in (2,4,5, 18,19,21, 15,17,27, 22,23, 25,26, 0,12,14):  # Lista de GPIO usados por luces vehiculares y peatonales.
+    Pin(p, Pin.OUT)                           # Configura cada pin como salida digital.
+
+# Botones 
+btn1 = Pin(13, Pin.IN, Pin.PULL_UP)           # Botón 1 en GPIO13 como entrada con resistencia pull-up interna (reposo=1).
+                                              # Al presionarlo va a 0. Solicita “cruce peatonal” al final del ciclo.
+btn2 = Pin(32, Pin.IN, Pin.PULL_UP)           # Botón 2 en GPIO32 con pull-up. Cambia de modo (Semáforos ↔ Cardíaco).
+
+# Buzzer PASIVO (GPIO33) y LED (GPIO1) 
+buzzer = PWM(Pin(33))                         # PWM en GPIO33 para excitar un buzzer pasivo (necesita onda).
+buzzer.freq(1200)                             # Frecuencia del PWM (tono del buzzer). Ajustable 800–2000 Hz.
+buzzer.duty(0)                                # Duty inicial 0 → apagado/silencio.
+led = Pin(1, Pin.OUT, value=0)                # LED indicador en GPIO1 como salida (0=apagado al inicio).
+
+buzzing = False                                # Bandera booleana: True cuando el buzzer está sonando.
+def buzz_on():                                 # Función para encender buzzer y LED.
+    global buzzing
+    buzzer.duty(512)                           # Duty ≈ 50% (rango 0..1023) → buzzer suena.
+    led.value(1)                               # Enciende el LED indicador.
+    buzzing = True                             # Actualiza estado.
+
+def buzz_off():                                # Función para apagar buzzer y LED.
+    global buzzing
+    buzzer.duty(0)                             # Duty 0 → silencio.
+    led.value(0)                               # Apaga LED.
+    buzzing = False                            # Actualiza estado.
+
+# “Cable” cardiaco (ADC35) 
+sensor = ADC(Pin(35))                          # ADC en GPIO35 para leer el cable “táctil”.
+sensor.atten(ADC.ATTN_11DB)                    # Rango 0..3.3V para esa lectura analógica.
+sensor.width(ADC.WIDTH_12BIT)                  # Resolución de 12 bits para el sensor.
+def read_avg(n=16):                            # Función para promediar lecturas y reducir ruido.
+    s = 0
+    for _ in range(n): s += sensor.read()      # Suma n lecturas consecutivas.
+    return s//n                                # Devuelve el promedio entero.
+
+#  Estado 
+MODE_SEMAFOROS = 0                             # Constante: modo semáforos (lógica de cruces).
+MODE_CARDIACO  = 1                             # Constante: modo cardiaco (buzzer por toque).
+mode = MODE_SEMAFOROS                          # Modo inicial: semáforos.
+peatonal_solicitado = False                    # Flag que indica si se pidió cruce peatonal (botón 1).
+_need_cardio_cal = False                       # Flag para calibrar umbrales al pasar a modo cardiaco.
+_on_th, _off_th = 2300, 2000                   # Umbrales iniciales (ON/encender y OFF/apagar) para el cable.
+
+#  IRQ botones 
+def _irq_btn1(_):                              # Rutina de interrupción del Botón 1 (se llama al presionar).
+    global peatonal_solicitado
+    if mode == MODE_SEMAFOROS:                 # Solo funciona en modo semáforos…
+        peatonal_solicitado = True             # Marca que al final del ciclo se haga cruce peatonal 7 s.
+
+def _irq_btn2(_):                              # Rutina de interrupción del Botón 2 (toggle de modo).
+    global mode, _need_cardio_cal
+    if mode == MODE_SEMAFOROS:                 # Si estaba en semáforos…
+        mode = MODE_CARDIACO                   # Cambia a modo cardiaco.
+        _need_cardio_cal = True                # Pide calibrar umbrales al entrar al modo.
+        mem32[m] = 0                           # Apaga todas las salidas (luces) inmediatamente.
+        buzz_off()                             # Asegura buzzer/LED apagados.
+    else:                                      # Si estaba en cardiaco…
+        mode = MODE_SEMAFOROS                  # Regresa a modo semáforos.
+        buzz_off()                             # Apaga buzzer/LED (por si estaban encendidos).
+
+btn1.irq(trigger=Pin.IRQ_FALLING, handler=_irq_btn1)  # Asocia la IRQ al Botón 1 (flanco descendente → presionado).
+btn2.irq(trigger=Pin.IRQ_FALLING, handler=_irq_btn2)  # Asocia la IRQ al Botón 2 (flanco descendente → presionado).
+
+# ================== BUCLE PRINCIPAL ==================
+while True:                                    # Bucle infinito del programa.
+    #  MODO SEMÁFOROS
+    while mode == MODE_SEMAFOROS:              # Ejecuta esta sección mientras estemos en modo semáforos.
+        # FASE A  (S1/S3 VERDE; S2/S4 ROJO; P1 parpadea; P2 ROJO)
+        for i in range(7):                     # 7 parpadeos del peatonal P1 (0.5 s ON / 0.5 s OFF).
+            mem32[m] = 0b00001010100001000001000000100000  # Enciende: S1_G y S3_G + P1_G; y fija ROJO S2/S4/P2.
+            dly(0.5)                            # Mantiene medio segundo encendido (escalado por potenciómetro).
+            if mode != MODE_SEMAFOROS: break    # Si cambiaron de modo, salir ya.
+            if i < 3:                           # En los 3 primeros parpadeos…
+                mem32[m] = 0b00001010000001000001000000100000  # Apaga solo P1_G (vehiculares siguen verdes).
+            else:                                # Desde el 4.º parpadeo al 7.º…
+                mem32[m] = 0b00000010000001000001000000000000  # Apaga P1_G y además S1_G y S3_G (parpadeo conjunto).
+            dly(0.5)                            # Medio segundo apagado.
+            if mode != MODE_SEMAFOROS: break    # Salida temprana si cambiaron de modo.
+        if mode != MODE_SEMAFOROS: mem32[m]=0; break  # Si cambiaron de modo, apaga todo y rompe el while.
+
+        mem32[m] = 0b00000010010001100001000000010000  # Enciende AMARILLO S1/S3 (transición) y peatones en ROJO.
+        dly(2)                                   # 2 segundos de amarillo.
+        if mode != MODE_SEMAFOROS: mem32[m]=0; break  # Salida si modo cambió.
+
+        # FASE B  (S2/S4 VERDE; S1/S3 ROJO; P2 parpadea; P1 ROJO)
+        for i in range(7):                      # 7 parpadeos del peatonal P2 (0.5 s ON / 0.5 s OFF).
+            mem32[m] = 0b00000100011000001000000000000101  # Enciende: S2_G y S4_G + P2_G; y fija ROJO S1/S3/P1.
+            dly(0.5)                            # Medio segundo encendido.
+            if mode != MODE_SEMAFOROS: break    # Salida si cambiaron de modo.
+            if i < 3:                           # Primeros 3 parpadeos…
+                mem32[m] = 0b00000000011000001000000000000101  # Apaga solo P2_G (vehiculares siguen verdes).
+            else:                                # Desde el 4.º al 7.º…
+                mem32[m] = 0b00000000010000001000000000000100  # Apaga P2_G y también S2_G/S4_G (parpadeo conjunto).
+            dly(0.5)                            # Medio segundo apagado.
+            if mode != MODE_SEMAFOROS: break    # Salida si cambiaron de modo.
+        if mode != MODE_SEMAFOROS: mem32[m]=0; break  # Si cambiaron de modo, apaga todo y rompe.
+
+        mem32[m] = 0b00000010010010001100000000000100  # Enciende AMARILLO S2/S4 (transición) y peatones en ROJO.
+        dly(2)                                   # 2 segundos de amarillo.
+        if mode != MODE_SEMAFOROS: mem32[m]=0; break  # Salida si modo cambió.
+
+        # Cruce peatonal (si se solicitó) 
+        if peatonal_solicitado:                 # Si el botón 1 lo pidió…
+            mem32[m] = 0b00000100100001001001000000000100  # Todos vehiculares en ROJO y ambos peatones en VERDE.
+            sleep(7)                            # 7 segundos fijos (no afectados por el potenciómetro).
+            peatonal_solicitado = False         # Limpia la solicitud para el siguiente ciclo.
+
+    # MODO CARDÍACO 
+    while mode == MODE_CARDIACO:                # Ejecuta mientras estemos en modo cardiaco.
+        if _need_cardio_cal:                    # Primera vez al entrar: calibración de umbrales.
+            mem32[m] = 0                        # Apaga salidas por si acaso.
+            buzz_off()                          # Asegura buzzer/LED apagados.
+            base = read_avg(64)                 # Toma baseline promediando 64 lecturas sin tocar el cable.
+            delta = max(120, int(base*0.08))    # Define margen: 8% del baseline o mínimo 120.
+            _on_th  = base + delta              # Umbral para ENCENDER (cuando valor sube por encima).
+            _off_th = base + (delta//2)         # Umbral para APAGAR (histéresis: más bajo que el de encendido).
+            _need_cardio_cal = False            # Marca que ya calibró.
+
+        v = read_avg(16)                        # Lee el sensor con un promedio de 16 para suavizar ruido.
+        if (not buzzing) and (v >= _on_th):     # Si está apagado y supera umbral alto…
+            buzz_on()                           # Enciende buzzer y LED (hay “toque”).
+        elif buzzing and (v <= _off_th):        # Si estaba encendido y baja por debajo del umbral bajo…
+            buzz_off()                          # Apaga buzzer y LED (soltaste).
+
+        sleep(0.02)                             # Pequeño retardo (20 ms) para ritmo de muestreo y CPU.
+
+
+
